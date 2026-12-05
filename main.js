@@ -1287,10 +1287,10 @@ const vr = {
       this.on = true; this.yaw = player.yaw; player.thirdPerson = false;
       footsteps.unlock(); audio();
       if (!locked) startUnlocked();
-      toast('VR: left stick walk, right stick turn, right trigger use, A jump');
+      toast('VR: left stick walk, right stick turn, right trigger use, A jump, press a stick for the menu');
     });
     renderer.xr.addEventListener('sessionend', () => {
-      this.on = false; this.move.set(0, 0); keys.ShiftLeft = false;
+      this.on = false; this.move.set(0, 0); keys.ShiftLeft = false; vrMenu.close();
       xrRig.position.set(0, 0, 0); xrRig.rotation.set(0, 0, 0); xrRig.updateMatrixWorld(true);
     });
   },
@@ -1306,6 +1306,13 @@ const vr = {
       const btn = i => !!gp.buttons[i] && gp.buttons[i].pressed;
       const pressed = i => btn(i) && !prev[i], released = i => !btn(i) && prev[i];
       const ax = dz(gp.axes[2] || 0), ay = dz(gp.axes[3] || 0);
+      if (pressed(3)) vrMenu.toggle();                                         // stick press: the VR menu
+      if (vrMenu.open) {                                                        // menu open: the right trigger clicks, B closes
+        if (h === 'right' && pressed(0)) vrMenu.click();
+        if (h === 'right' && pressed(5)) vrMenu.close();
+        this.prev[h] = gp.buttons.map(b => b.pressed);
+        continue;
+      }
       if (h === 'left') {
         this.move.set(ax, -ay);
         keys.ShiftLeft = btn(0);                                                // trigger: run
@@ -1351,6 +1358,111 @@ const vr = {
   },
 };
 vr.init();
+
+// ---------------------------------------------------------------- the VR menu (the web page's panels can't be seen in a headset)
+// Press either thumbstick to open it: it floats in front of you. Look at a button (a dot shows where) and pull the
+// right trigger. It hosts or joins an online room (with a keypad for the code), sets the sound, turns the killers on/off.
+const VR_KEYS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const vrMenu = {
+  open: false, page: 'main', code: '', mesh: null, dot: null, canvas: null, tex: null, buttons: [], hover: null, redrawT: 0,
+  ray: new THREE.Raycaster(),
+  build() {
+    const c = this.canvas = document.createElement('canvas'); c.width = 1024; c.height = 768;
+    this.tex = new THREE.CanvasTexture(c); this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.9), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, depthTest: false, depthWrite: false }));
+    this.mesh.renderOrder = 999;
+    this.dot = new THREE.Mesh(new THREE.CircleGeometry(0.012, 16), new THREE.MeshBasicMaterial({ color: '#ffe066', depthTest: false, depthWrite: false }));
+    this.dot.renderOrder = 1000; this.dot.position.z = 0.002;
+    this.mesh.add(this.dot);
+  },
+  toggle() { if (this.open) this.close(); else this.show(); },
+  show() {
+    if (!this.mesh) this.build();
+    tools.mouseUp(0);
+    const f = camForward(_v1); f.y = 0; f.normalize();
+    this.mesh.position.copy(camera.position).addScaledVector(f, 1.3); this.mesh.position.y = camera.position.y - 0.1;
+    this.mesh.lookAt(camera.position.x, this.mesh.position.y, camera.position.z);
+    scene.add(this.mesh);
+    this.open = true; menuOpen = true; this.page = 'main';
+    this.draw(); beep(700, 0.06, 'sine', 0.05);
+  },
+  close() {
+    if (this.mesh) scene.remove(this.mesh);
+    this.open = false; menuOpen = false; this.hover = null;
+  },
+  // where you're looking on the panel
+  update(dt) {
+    if (!this.open) return;
+    this.ray.set(camera.position, camForward(_v1));
+    const hit = this.ray.intersectObject(this.mesh, false)[0];
+    let hov = null;
+    if (hit && hit.uv) {
+      this.dot.visible = true;
+      this.dot.position.set((hit.uv.x - 0.5) * 1.2, (hit.uv.y - 0.5) * 0.9, 0.002);
+      const px = hit.uv.x * 1024, py = (1 - hit.uv.y) * 768;
+      hov = this.buttons.find(b => px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) || null;
+    } else this.dot.visible = false;
+    if (hov !== this.hover) { this.hover = hov; this.draw(); }
+    if ((this.redrawT -= dt) <= 0) { this.redrawT = 0.5; this.draw(); }   // online status changes by itself
+  },
+  click() {
+    const b = this.hover;
+    if (!b) return;
+    beep(900, 0.05, 'square', 0.05);
+    b.act(); this.draw();
+  },
+  button(x, y, w, h, label, act, color = '#2f9e44') { this.buttons.push({ x, y, w, h, label, act, color }); },
+  draw() {
+    if (!this.canvas) return;
+    const g = this.canvas.getContext('2d'), W = 1024;
+    this.buttons = [];
+    // (a hovered button keeps its place across redraws, so match it by label)
+    const hoverLabel = this.hover && this.hover.label;
+    this.hover = null;
+    g.clearRect(0, 0, W, 768);
+    g.fillStyle = '#111d'; g.strokeStyle = '#2f9e44'; g.lineWidth = 8;
+    g.beginPath(); g.roundRect(4, 4, W - 8, 760, 28); g.fill(); g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+    if (this.page === 'join') {
+      g.font = 'bold 50px sans-serif'; g.fillText('TYPE THE ROOM CODE', W / 2, 60);
+      g.font = 'bold 84px monospace'; g.fillStyle = '#8ce99a';
+      g.fillText((this.code + '______').slice(0, 6).split('').join(' '), W / 2, 150);
+      [...VR_KEYS].forEach((ch, i) => this.button(64 + (i % 8) * 113, 220 + Math.floor(i / 8) * 88, 104, 78, ch, () => { if (this.code.length < 6) this.code += ch; }, '#364fc7'));
+      this.button(64, 590, 280, 90, 'DELETE', () => { this.code = this.code.slice(0, -1); }, '#555');
+      this.button(372, 590, 280, 90, 'JOIN', () => { if (this.code) { net.join(this.code); this.page = 'main'; } });
+      this.button(680, 590, 280, 90, 'BACK', () => { this.page = 'main'; }, '#555');
+    } else {
+      g.font = 'bold 50px sans-serif'; g.fillText('APE SANDBOX', W / 2, 56);
+      g.font = '30px sans-serif';
+      const room = net.on ? 'Room ' + net.code + ' · ' + net.roster.map(e => e.look.name).join(', ') : 'Playing alone';
+      g.fillText(room.length > 60 ? room.slice(0, 58) + '…' : room, W / 2, 118);
+      g.fillStyle = '#bbb'; g.fillText($('netStatus').textContent || ' ', W / 2, 160);
+      if (!net.on) {
+        this.button(64, 200, 430, 110, 'HOST A GAME', () => net.hostGame());
+        this.button(530, 200, 430, 110, 'JOIN A ROOM', () => { this.page = 'join'; this.code = ''; }, '#364fc7');
+      } else this.button(64, 200, 896, 110, 'LEAVE ROOM', () => net.leave(), '#c92a2a');
+      this.button(64, 345, 200, 110, 'SOUND −', () => { volume.master = Math.max(0, Math.round(volume.master * 10 - 1) / 10); volume.muted = false; applyVolume(); }, '#1c7ed6');
+      this.button(300, 345, 424, 110, volume.muted ? 'SOUND: MUTED' : 'SOUND: ' + Math.round(volume.master * 100) + '%', () => { volume.muted = !volume.muted; applyVolume(); }, '#444');
+      this.button(760, 345, 200, 110, 'SOUND +', () => { volume.master = Math.min(1, Math.round(volume.master * 10 + 1) / 10); volume.muted = false; applyVolume(); }, '#1c7ed6');
+      this.button(64, 490, 430, 110, director.on ? 'KILLERS: ON' : 'KILLERS: OFF', () => {
+        if (net.client) net.send({ t: 'cmd', c: 'KeyK' }); else director.toggle();
+      }, director.on ? '#c92a2a' : '#555');
+      this.button(530, 490, 430, 110, 'CLOSE MENU', () => this.close(), '#555');
+      g.fillStyle = '#bbb'; g.font = '26px sans-serif';
+      g.fillText('Look at a button and pull the right trigger · press a stick to close', W / 2, 700);
+    }
+    for (const b of this.buttons) {
+      const on = b.label === hoverLabel;
+      if (on) this.hover = b;
+      g.fillStyle = b.color; g.beginPath(); g.roundRect(b.x, b.y, b.w, b.h, 16); g.fill();
+      if (on) { g.strokeStyle = '#ffe066'; g.lineWidth = 8; g.stroke(); }
+      g.fillStyle = '#fff'; g.font = 'bold ' + (b.h < 90 ? 44 : 40) + 'px sans-serif';
+      g.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 2);
+    }
+    this.tex.needsUpdate = true;
+  },
+};
+
 
 // ---------------------------------------------------------------- killers (NPCs that hunt the player)
 const KILL_SCALE = 1.35;            // saw runner kill scene: its victim ape ~= our ape's size at this scale
@@ -3785,6 +3897,7 @@ function frame() {
   const t0 = performance.now();
   pad.update(dt);
   vr.input(dt);
+  vrMenu.update(dt);
   updatePlayer(dt);
   tools.preStep();
   antiTunnel.before();
@@ -3870,7 +3983,7 @@ Promise.all([loadApe(), loadMap(), loadPropModels()]).then(() => computer.load()
   coinPickups.spawnAll(30);
   updateCoins();
   if (save.owned.includes('stick')) giveStickTool();
-  window.__ape = { rig, player, props, apeRoot, camera, tools, killers, shop, save, stick, nav, perf, computer, footsteps, dread, pad, ragdolls, bloodMoon, touch, vr, xrRig, secCams, hats, net, director, volume, applyVolume, soundPanel, antiTunnel };
+  window.__ape = { rig, player, props, apeRoot, camera, tools, killers, shop, save, stick, nav, perf, computer, footsteps, dread, pad, ragdolls, bloodMoon, touch, vr, xrRig, secCams, hats, net, director, volume, applyVolume, soundPanel, antiTunnel, vrMenu };
   net.autoJoin();
   const extras = stick.load().then(() => shop.attachStick()).catch(err => { console.error(err); toast('Stick failed to load: ' + err.message); });
   const cams = secCams.load().then(() => secCams.placeAll()).catch(err => { console.error(err); toast('Cameras failed to load: ' + err.message); });
